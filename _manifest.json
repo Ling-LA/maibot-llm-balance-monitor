@@ -1,6 +1,6 @@
 {
   "manifest_version": 2,
-  "version": "1.8.4",
+  "version": "1.8.5",
   "name": "MaiBot LLM 余额与用量统计 | LLM Balance Monitor",
   "description": "为 MaiBot 查询多个 LLM 平台的账户余额与按日消费趋势，支持近 7 天、今日、本月折线图及图片卡片汇总。",
   "author": {

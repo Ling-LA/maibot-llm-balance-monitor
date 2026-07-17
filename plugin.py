@@ -46,6 +46,7 @@ def _load_manifest_version() -> str:
 PLUGIN_VERSION = _load_manifest_version()
 CONFIG_SCHEMA_VERSION = "1.8.0"
 DEFAULT_TIMEOUT = 10  # 秒
+SEND_RPC_TIMEOUT_MS = 90_000
 
 DEEPSEEK_DEFAULT_BASE_URL = "https://api.deepseek.com"
 DEEPSEEK_BALANCE_PATH = "/user/balance"
@@ -1434,6 +1435,65 @@ class LLMBalancePlugin(MaiBotPlugin):
             return str(error or "能力调用返回 success=false")
         return None
 
+    @staticmethod
+    def _is_rpc_timeout(exc: Exception) -> bool:
+        """识别 SDK/Host 的 RPC 超时，不依赖 MaiBot 主程序内部异常类型。"""
+        code = getattr(exc, "code", None)
+        code_value = getattr(code, "value", code)
+        return str(code_value or "").upper() == "E_TIMEOUT"
+
+    async def _send_text_checked(
+        self,
+        text: str,
+        stream_id: str,
+    ) -> Tuple[bool, Optional[str], bool]:
+        """发送文字并收敛能力异常；第三个返回值表示发送结果是否未知。"""
+        try:
+            result = await self.ctx.send.text(
+                text,
+                stream_id,
+                rpc_timeout_ms=SEND_RPC_TIMEOUT_MS,
+            )
+        except Exception as exc:
+            timed_out = self._is_rpc_timeout(exc)
+            message = (
+                "文字发送等待平台确认超时，发送结果未知"
+                if timed_out else f"文字发送异常：{exc}"
+            )
+            if timed_out:
+                logger.warning("%s", message)
+            else:
+                logger.error("%s", message, exc_info=True)
+            return False, message, timed_out
+        error = self._capability_error_message(result)
+        return error is None, error, False
+
+    async def _send_image_checked(
+        self,
+        image_base64: str,
+        stream_id: str,
+    ) -> Tuple[bool, Optional[str], bool]:
+        """发送图片并收敛能力异常；超时时不应立即补发文字。"""
+        try:
+            result = await self.ctx.send.image(
+                image_base64,
+                stream_id,
+                rpc_timeout_ms=SEND_RPC_TIMEOUT_MS,
+            )
+        except Exception as exc:
+            timed_out = self._is_rpc_timeout(exc)
+            message = (
+                "图片发送等待平台确认超时，发送结果未知"
+                if timed_out else f"图片发送异常：{exc}"
+            )
+            if timed_out:
+                logger.warning("%s", message)
+            else:
+                logger.error("%s", message, exc_info=True)
+            return False, message, timed_out
+        error = self._capability_error_message(result)
+        return error is None, error, False
+
     def _collect_providers(self) -> Tuple[List[_BalanceProvider], List[str]]:
         """根据当前配置构造所有 enabled 平台的 Provider 实例。
 
@@ -1543,7 +1603,9 @@ class LLMBalancePlugin(MaiBotPlugin):
                 )
             else:
                 deny_msg = "❌ 你没有权限查询 LLM 平台余额"
-            await self.ctx.send.text(deny_msg, stream_id)
+            sent, send_error, _ = await self._send_text_checked(deny_msg, stream_id)
+            if not sent:
+                return False, send_error or "权限提示发送失败", 1
             return False, "用户 %s 无权限" % user_id, 1
 
         providers, skipped_notes = self._collect_providers()
@@ -1552,20 +1614,20 @@ class LLMBalancePlugin(MaiBotPlugin):
                 # 平台都 enabled 了，只是凭证没填全：给出针对性的缺失清单，
                 # 而不是笼统的"未启用任何平台"，方便用户直接定位要补哪个凭证。
                 detail = "\n".join(f"· {note}" for note in skipped_notes)
-                await self.ctx.send.text(
+                sent, send_error, _ = await self._send_text_checked(
                     "❌ 已启用的平台都没有配置完整凭证，无法查询：\n" + detail,
                     stream_id,
                 )
+                if not sent:
+                    return False, send_error or "配置提示发送失败", 1
                 return False, "启用的平台凭证不完整", 1
-            await self.ctx.send.text(
+            sent, send_error, _ = await self._send_text_checked(
                 "❌ 未启用任何平台，请在配置文件的平台配置段设置 enabled=true 并填入对应凭证",
                 stream_id,
             )
+            if not sent:
+                return False, send_error or "配置提示发送失败", 1
             return False, "无可用平台", 1
-
-        await self.ctx.send.text(
-            f"⏳ 正在并行查询 {len(providers)} 个平台的余额与{usage_range.label}用量...", stream_id,
-        )
 
         # 并行查询；阻塞式 urllib 放进线程池时限制并发，避免多平台扩展后压垮默认线程池。
         fetch_semaphore = asyncio.Semaphore(
@@ -1651,14 +1713,17 @@ class LLMBalancePlugin(MaiBotPlugin):
                         failure_stage = "html2png_empty"
 
             if image_b64:
-                try:
-                    send_result = await self.ctx.send.image(image_b64, stream_id)
-                    send_error = self._capability_error_message(send_result)
-                    if send_error:
-                        raise RuntimeError(send_error)
-                except Exception as exc:
+                image_sent, image_error, image_result_unknown = await self._send_image_checked(
+                    image_b64,
+                    stream_id,
+                )
+                if not image_sent and image_result_unknown:
+                    # RPC 超时只表示没有在时限内收到确认，平台仍可能已经发送成功。
+                    # 此时补发文字会制造重复消息，因此直接结束并返回可诊断结果。
+                    return False, image_error or "图片发送确认超时，结果未知", 1
+                if not image_sent:
                     failure_stage = "send_image"
-                    failure_exc = exc
+                    failure_exc = RuntimeError(image_error or "图片发送失败")
 
             if failure_stage:
                 stage_msg = {
@@ -1678,11 +1743,10 @@ class LLMBalancePlugin(MaiBotPlugin):
             report = self._format_text_report(records, skipped_notes, usage_range)
             if render_fallback_notice:
                 report = f"{render_fallback_notice}\n\n{report}"
-            send_result = await self.ctx.send.text(report, stream_id)
-            text_error = self._capability_error_message(send_result)
-            if text_error:
+            text_sent, text_error, _ = await self._send_text_checked(report, stream_id)
+            if not text_sent:
                 logger.error("余额文本报告发送失败：%s", text_error)
-                return False, "文本报告发送失败：%s" % text_error, 1
+                return False, "文本报告发送失败：%s" % (text_error or "未知错误"), 1
 
         return True, "余额查询完成", 1
 
