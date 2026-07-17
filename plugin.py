@@ -1393,12 +1393,19 @@ class LLMBalancePlugin(MaiBotPlugin):
     def __init__(self) -> None:
         super().__init__()
         self._admin_set: set[str] = set()
+        self._balance_tasks: Dict[str, asyncio.Task[Tuple[bool, str, int]]] = {}
 
     async def on_load(self) -> None:
         self._refresh_admin_cache()
         logger.info("LLM 余额查询插件(v%s)初始化完成。", PLUGIN_VERSION)
 
     async def on_unload(self) -> None:
+        tasks = list(self._balance_tasks.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._balance_tasks.clear()
         logger.info("LLM 余额查询插件已卸载。")
 
     async def on_config_update(
@@ -1419,6 +1426,24 @@ class LLMBalancePlugin(MaiBotPlugin):
 
     def _check_admin(self, user_id: str) -> bool:
         return str(user_id) in self._admin_set
+
+    def _finish_balance_task(
+        self,
+        stream_id: str,
+        task: asyncio.Task[Tuple[bool, str, int]],
+    ) -> None:
+        """回收后台查询任务，并消费异常以免出现未处理 Task 警告。"""
+        if self._balance_tasks.get(stream_id) is task:
+            self._balance_tasks.pop(stream_id, None)
+        if task.cancelled():
+            return
+        try:
+            success, message, _ = task.result()
+        except Exception:
+            logger.exception("余额后台任务执行异常: stream_id=%s", stream_id)
+            return
+        if not success:
+            logger.warning("余额后台任务未完成: stream_id=%s message=%s", stream_id, message)
 
     @staticmethod
     def _capability_error_message(result: Any) -> Optional[str]:
@@ -1591,6 +1616,34 @@ class LLMBalancePlugin(MaiBotPlugin):
     async def handle_balance(self, stream_id: str = "", group_id: str = "",
                              user_id: str = "", text: str = "",
                              plugin_config: Optional[dict] = None, **kwargs):
+        """立即登记后台任务，避免超过 Host 的 60 秒命令调用上限。"""
+        existing_task = self._balance_tasks.get(stream_id)
+        if existing_task is not None and not existing_task.done():
+            return True, "当前会话的余额查询仍在执行", 1
+
+        task = asyncio.create_task(
+            self._handle_balance_async(
+                stream_id=stream_id,
+                group_id=group_id,
+                user_id=user_id,
+                text=text,
+                plugin_config=plugin_config,
+                **kwargs,
+            ),
+            name=f"llm-balance:{stream_id}",
+        )
+        self._balance_tasks[stream_id] = task
+        task.add_done_callback(
+            lambda finished, current_stream_id=stream_id: self._finish_balance_task(
+                current_stream_id,
+                finished,
+            ),
+        )
+        return True, "余额查询已在后台启动", 1
+
+    async def _handle_balance_async(self, stream_id: str = "", group_id: str = "",
+                                    user_id: str = "", text: str = "",
+                                    plugin_config: Optional[dict] = None, **kwargs):
         """查询余额与用量：默认近 7 天，可指定今日或本月。"""
         usage_range = _UsageRange.from_command(text)
         if self.config.settings.admin_only and not self._check_admin(user_id):
