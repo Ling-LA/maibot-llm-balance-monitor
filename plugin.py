@@ -4,6 +4,10 @@
 
 """
 
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
+
 import asyncio
 import base64
 import datetime
@@ -16,9 +20,6 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from decimal import Decimal, InvalidOperation
-from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 
 from maibot_sdk import CONFIG_RELOAD_SCOPE_SELF, Command, Field, MaiBotPlugin, PluginConfigBase
 
@@ -43,11 +44,13 @@ def _load_manifest_version() -> str:
 
 
 PLUGIN_VERSION = _load_manifest_version()
-CONFIG_SCHEMA_VERSION = "1.5.0"
+CONFIG_SCHEMA_VERSION = "1.8.0"
 DEFAULT_TIMEOUT = 10  # 秒
 
 DEEPSEEK_DEFAULT_BASE_URL = "https://api.deepseek.com"
 DEEPSEEK_BALANCE_PATH = "/user/balance"
+DEEPSEEK_USAGE_BASE_URL = "https://platform.deepseek.com"
+DEEPSEEK_USAGE_PATH = "/api/v0/usage/by_api_key/cost"
 
 SILICONFLOW_DEFAULT_BASE_URL = "https://api.siliconflow.cn"
 SILICONFLOW_USER_INFO_PATH = "/v1/user/info"
@@ -55,6 +58,24 @@ SILICONFLOW_USER_INFO_PATH = "/v1/user/info"
 ALIYUN_DEFAULT_ENDPOINT = "https://business.aliyuncs.com"
 ALIYUN_BSSOPENAPI_VERSION = "2017-12-14"
 ALIYUN_QUERY_ACCOUNT_BALANCE_ACTION = "QueryAccountBalance"
+ALIYUN_QUERY_ACCOUNT_BILL_ACTION = "QueryAccountBill"
+
+VOLCENGINE_DEFAULT_ENDPOINT = "https://open.volcengineapi.com"
+VOLCENGINE_BILLING_ACTION = "QueryBalanceAcct"
+VOLCENGINE_BILL_DETAIL_ACTION = "ListBillDetail"
+VOLCENGINE_BILLING_VERSION = "2022-01-01"
+VOLCENGINE_BILLING_REGION = "cn-north-1"
+VOLCENGINE_BILLING_SERVICE = "billing"
+
+ZHIPU_DEFAULT_BASE_URL = "https://open.bigmodel.cn"
+ZHIPU_BALANCE_PATH = "/api/biz/account/query-customer-account-report"
+ZHIPU_USAGE_PATH = "/api/finance/expenseBill/expenseBillListByDay"
+
+MIMO_DEFAULT_BASE_URL = "https://platform.xiaomimimo.com"
+MIMO_BALANCE_PATH = "/api/v1/balance"
+MIMO_USAGE_PATH = "/api/v1/usage/detail/list"
+
+CHINA_TIMEZONE = datetime.timezone(datetime.timedelta(hours=8))
 
 CURRENCY_SYMBOLS = {"CNY": "￥", "USD": "$", "EUR": "€", "JPY": "¥"}
 
@@ -66,7 +87,7 @@ OUTPUT_FORMATS = (OUTPUT_FORMAT_TEXT, OUTPUT_FORMAT_IMAGE, OUTPUT_FORMAT_BOTH)
 MAX_FETCH_ATTEMPTS = 2
 RETRY_BACKOFF_SECONDS = 0.5
 RETRYABLE_HTTP_STATUSES = (429, 500, 502, 503, 504)
-DEFAULT_PROVIDER_CONCURRENCY = 3
+DEFAULT_PROVIDER_CONCURRENCY = 6
 
 
 # --- 网络层 ---
@@ -150,7 +171,7 @@ class PluginSection(PluginConfigBase):
 
     __ui_label__ = "插件设置"
 
-    name: str = Field(default="llm_balance_plugin", json_schema_extra={"disabled": True})
+    name: str = Field(default="ling_llm_balance_monitor", json_schema_extra={"disabled": True})
     config_version: str = Field(default=CONFIG_SCHEMA_VERSION, json_schema_extra={"disabled": True})
     enabled: bool = Field(default=True, description="是否启用插件",
                           json_schema_extra={"label": "启用插件"})
@@ -196,6 +217,20 @@ class DeepSeekProviderSection(PluginConfigBase):
     api_key: str = Field(default="", json_schema_extra={"label": "API Key", "x-widget": "password"})
     base_url: str = Field(default=DEEPSEEK_DEFAULT_BASE_URL,
                           json_schema_extra={"label": "API 基地址"})
+    usage_session_cookie: str = Field(
+        default="",
+        description="DeepSeek 控制台用量请求的完整 Cookie；用于通过风控校验，可留空",
+        json_schema_extra={"label": "用量查询 Cookie（可选）", "x-widget": "password"},
+    )
+    usage_authorization: str = Field(
+        default="",
+        description="DeepSeek 控制台 /api/v0/usage/ 请求的 Authorization 请求头值",
+        json_schema_extra={"label": "用量查询 Authorization", "x-widget": "password"},
+    )
+    usage_base_url: str = Field(
+        default=DEEPSEEK_USAGE_BASE_URL,
+        json_schema_extra={"label": "用量查询基地址"},
+    )
 
 
 class SiliconFlowProviderSection(PluginConfigBase):
@@ -227,6 +262,58 @@ class AliyunProviderSection(PluginConfigBase):
     )
 
 
+class VolcengineProviderSection(PluginConfigBase):
+    """火山引擎费用中心账户余额配置。"""
+
+    __ui_label__ = "火山方舟（扣费账户）"
+
+    enabled: bool = Field(default=False, json_schema_extra={"label": "启用火山方舟余额"})
+    access_key_id: str = Field(default="", json_schema_extra={"label": "AccessKey ID"})
+    secret_access_key: str = Field(
+        default="",
+        json_schema_extra={"label": "Secret Access Key", "x-widget": "password"},
+    )
+    endpoint: str = Field(
+        default=VOLCENGINE_DEFAULT_ENDPOINT,
+        description="火山引擎 OpenAPI Endpoint",
+        json_schema_extra={"label": "Endpoint"},
+    )
+
+
+class ZhipuProviderSection(PluginConfigBase):
+    """智谱开放平台控制台余额配置。"""
+
+    __ui_label__ = "智谱 AI"
+
+    enabled: bool = Field(default=False, json_schema_extra={"label": "启用智谱余额"})
+    authorization_token: str = Field(
+        default="",
+        description="智谱控制台 bigmodel_token_production Cookie 的值；不是模型 API Key",
+        json_schema_extra={"label": "控制台 Authorization Token", "x-widget": "password"},
+    )
+    base_url: str = Field(
+        default=ZHIPU_DEFAULT_BASE_URL,
+        json_schema_extra={"label": "控制台基地址"},
+    )
+
+
+class MimoProviderSection(PluginConfigBase):
+    """小米 MiMo 开放平台控制台余额配置。"""
+
+    __ui_label__ = "小米 MiMo"
+
+    enabled: bool = Field(default=False, json_schema_extra={"label": "启用 MiMo 余额"})
+    session_cookie: str = Field(
+        default="",
+        description="MiMo 控制台登录后的完整 Cookie 请求头；模型 API Key 不能查询余额",
+        json_schema_extra={"label": "控制台 Session Cookie", "x-widget": "password"},
+    )
+    base_url: str = Field(
+        default=MIMO_DEFAULT_BASE_URL,
+        json_schema_extra={"label": "控制台基地址"},
+    )
+
+
 class LLMBalanceConfig(PluginConfigBase):
     """插件完整配置。
 
@@ -239,6 +326,95 @@ class LLMBalanceConfig(PluginConfigBase):
     deepseek: DeepSeekProviderSection = Field(default_factory=DeepSeekProviderSection)
     siliconflow: SiliconFlowProviderSection = Field(default_factory=SiliconFlowProviderSection)
     aliyun: AliyunProviderSection = Field(default_factory=AliyunProviderSection)
+    volcengine: VolcengineProviderSection = Field(default_factory=VolcengineProviderSection)
+    zhipu: ZhipuProviderSection = Field(default_factory=ZhipuProviderSection)
+    mimo: MimoProviderSection = Field(default_factory=MimoProviderSection)
+
+# --- 用量统计模型 ---
+
+class _UsageRange:
+    """一次用量查询的自然日范围，统一按中国标准时间计算。"""
+
+    def __init__(self, key: str, label: str,
+                 start_date: datetime.date, end_date: datetime.date) -> None:
+        self.key = key
+        self.label = label
+        self.start_date = start_date
+        self.end_date = end_date
+
+    @classmethod
+    def from_command(cls, text: str) -> "_UsageRange":
+        today = datetime.datetime.now(CHINA_TIMEZONE).date()
+        normalized = text.strip().replace(" ", "")
+        if normalized.endswith(("今日", "今天", "当天")):
+            return cls("today", "今日", today, today)
+        if normalized.endswith(("本月", "当月")):
+            return cls("month", "本月", today.replace(day=1), today)
+        return cls("7d", "近 7 天", today - datetime.timedelta(days=6), today)
+
+    def dates(self) -> List[datetime.date]:
+        day_count = (self.end_date - self.start_date).days + 1
+        return [self.start_date + datetime.timedelta(days=index) for index in range(day_count)]
+
+    def months(self) -> List[str]:
+        months: List[str] = []
+        cursor = self.start_date.replace(day=1)
+        end_month = self.end_date.replace(day=1)
+        while cursor <= end_month:
+            months.append(cursor.strftime("%Y-%m"))
+            cursor = (cursor.replace(day=28) + datetime.timedelta(days=4)).replace(day=1)
+        return months
+
+    def epoch_bounds(self) -> Tuple[int, int]:
+        start = datetime.datetime.combine(
+            self.start_date, datetime.time.min, tzinfo=CHINA_TIMEZONE,
+        )
+        end = datetime.datetime.combine(
+            self.end_date + datetime.timedelta(days=1),
+            datetime.time.min,
+            tzinfo=CHINA_TIMEZONE,
+        )
+        return int(start.timestamp()), int(end.timestamp())
+
+
+class _UsageSeries:
+    """单个平台的按日消费序列。"""
+
+    def __init__(self, usage_range: _UsageRange, currency: str = "CNY",
+                 values: Optional[Dict[datetime.date, Decimal]] = None,
+                 note: Optional[str] = None, supported: bool = True) -> None:
+        self.range = usage_range
+        self.currency = currency.upper()
+        raw_values = values or {}
+        self.points = [
+            (day, raw_values.get(day, Decimal("0")))
+            for day in usage_range.dates()
+        ]
+        self.note = note
+        self.supported = supported
+
+    @property
+    def total(self) -> Decimal:
+        return sum((value for _, value in self.points), Decimal("0"))
+
+
+def _decimal_amount(value: Any) -> Decimal:
+    """严格解析账单金额，非法字段应暴露为解析错误。"""
+    amount = Decimal(str(value))
+    if not amount.is_finite():
+        raise ValueError(f"账单金额不是有限数值：{value!r}")
+    return amount
+
+
+def _date_in_range(value: str, usage_range: _UsageRange) -> Optional[datetime.date]:
+    """解析接口日期并过滤到本次查询范围。"""
+    try:
+        day = datetime.date.fromisoformat(value[:10])
+    except (TypeError, ValueError):
+        return None
+    if usage_range.start_date <= day <= usage_range.end_date:
+        return day
+    return None
 
 
 # --- Provider 抽象 ---
@@ -299,18 +475,37 @@ class _BalanceProvider:
             with _NO_REDIRECT_OPENER.open(req, timeout=self.timeout) as resp:
                 body = resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
-            raise _BalanceHTTPError(exc.code, self._extract_http_error_detail(exc))
+            raise _BalanceHTTPError(exc.code, self._extract_http_error_detail(exc)) from exc
         except urllib.error.URLError as exc:
             # Python 3.10+ socket.timeout == TimeoutError；urlopen 超时实际抛 URLError(reason=TimeoutError())，
             # 不会直接进 except TimeoutError——所以从 exc.reason 还原超时语义。
             if isinstance(exc.reason, TimeoutError):
-                raise _BalanceRequestError(f"请求超时：{exc.reason}")
-            raise _BalanceRequestError(str(exc.reason or exc))
+                raise _BalanceRequestError(f"请求超时：{exc.reason}") from exc
+            raise _BalanceRequestError(str(exc.reason or exc)) from exc
 
         try:
             return json.loads(body)
         except ValueError as exc:
-            raise _BalanceRequestError(f"响应不是合法 JSON：{exc}")
+            raise _BalanceRequestError(f"响应不是合法 JSON：{exc}") from exc
+
+    def _read_json_request(self, request: urllib.request.Request) -> Dict[str, Any]:
+        """执行已构造好的请求并统一处理网络、HTTP 与 JSON 错误。"""
+        try:
+            with _NO_REDIRECT_OPENER.open(request, timeout=self.timeout) as response:
+                body = response.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            raise _BalanceHTTPError(exc.code, self._extract_http_error_detail(exc)) from exc
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, TimeoutError):
+                raise _BalanceRequestError(f"请求超时：{exc.reason}") from exc
+            raise _BalanceRequestError(str(exc.reason or exc)) from exc
+        try:
+            payload = json.loads(body)
+        except ValueError as exc:
+            raise _BalanceRequestError(f"响应不是合法 JSON：{exc}") from exc
+        if not isinstance(payload, dict):
+            raise _BalanceBusinessError("接口返回了非对象 JSON")
+        return payload
 
     @staticmethod
     def _extract_http_error_detail(exc: urllib.error.HTTPError) -> str:
@@ -325,19 +520,38 @@ class _BalanceProvider:
         except ValueError:
             return raw[:200]
         if isinstance(parsed, dict):
+            metadata = parsed.get("ResponseMetadata")
+            metadata_error = metadata.get("Error") if isinstance(metadata, dict) else None
+            if isinstance(metadata_error, dict):
+                code = str(metadata_error.get("Code") or "").strip()
+                message = str(metadata_error.get("Message") or "").strip()
+                if message:
+                    return (f"{code}: {message}" if code else message)[:200]
             err = parsed.get("error")
             if isinstance(err, dict):
                 msg = str(err.get("message") or "")
                 if msg:
                     return msg[:200]
-            msg = str(parsed.get("message") or "")
+            msg = str(parsed.get("message") or parsed.get("msg") or "")
             if msg:
                 return msg[:200]
+            code = str(parsed.get("Code") or "").strip()
+            message = str(parsed.get("Message") or "").strip()
+            if message:
+                return (f"{code}: {message}" if code else message)[:200]
         return raw[:200]
 
     def to_record(self, payload: Dict[str, Any]) -> "_BalanceRecord":
         """把原始响应转换为结构化 _BalanceRecord，由子类实现。"""
         raise NotImplementedError
+
+    def fetch_usage_sync(self, usage_range: _UsageRange) -> _UsageSeries:
+        """查询按日消费；没有官方历史接口的平台明确返回不支持。"""
+        return _UsageSeries(
+            usage_range,
+            note="官方 API 暂不提供历史用量查询",
+            supported=False,
+        )
 
     @staticmethod
     def _format_amount(value: Any) -> Optional[str]:
@@ -361,12 +575,16 @@ class _BalanceRecord:
     def __init__(self, display_name: str, status: Optional[str] = None,
                  status_ok: bool = True,
                  entries: Optional[List[Dict[str, Any]]] = None,
-                 note: Optional[str] = None) -> None:
+                 note: Optional[str] = None,
+                 usage: Optional[_UsageSeries] = None,
+                 usage_error: Optional[str] = None) -> None:
         self.display_name = display_name
         self.status = status                    # 已格式化的状态描述
         self.status_ok = status_ok
         self.entries = entries or []            # [{currency, total, granted, topped, labels?}]
         self.note = note                        # 额外说明（如解析失败、空响应）
+        self.usage = usage
+        self.usage_error = usage_error
 
 
 # --- 内置 Provider ---
@@ -375,9 +593,29 @@ class _DeepSeekProvider(_BalanceProvider):
     display_name = "DeepSeek"
     path = DEEPSEEK_BALANCE_PATH
 
+    def __init__(self, api_key: str, base_url: str, timeout: int,
+                 usage_session_cookie: str = "",
+                 usage_authorization: str = "",
+                 usage_base_url: str = DEEPSEEK_USAGE_BASE_URL) -> None:
+        super().__init__(api_key=api_key, base_url=base_url, timeout=timeout)
+        self.usage_session_cookie = usage_session_cookie.strip()
+        self.usage_authorization = usage_authorization.strip()
+        self.usage_base_url = usage_base_url.strip().rstrip("/") or DEEPSEEK_USAGE_BASE_URL
+
     @property
     def default_base_url(self) -> str:
         return DEEPSEEK_DEFAULT_BASE_URL
+
+    @staticmethod
+    def _entry_is_all_zero(entry: Dict[str, Any]) -> bool:
+        """判断一个币种的总额、赠金和充值余额是否都明确为零。"""
+        values = (entry.get("total"), entry.get("granted"), entry.get("topped"))
+        if any(value is None for value in values):
+            return False
+        try:
+            return all(Decimal(str(value)) == 0 for value in values)
+        except (InvalidOperation, TypeError, ValueError):
+            return False
 
     def to_record(self, payload: Dict[str, Any]) -> _BalanceRecord:
         is_available = bool(payload.get("is_available", False))
@@ -400,9 +638,107 @@ class _DeepSeekProvider(_BalanceProvider):
                 "granted": self._format_amount(info.get("granted_balance")),
                 "topped": self._format_amount(info.get("topped_up_balance")),
             })
+
+        # DeepSeek 通常同时返回 USD/CNY；当其中一个币种完全为零、另一个有余额时，
+        # 隐藏无实际意义的零余额行。若所有币种都是零，则全部保留以明确反映账号状态。
+        non_zero_entries = [
+            entry for entry in record.entries
+            if not self._entry_is_all_zero(entry)
+        ]
+        if non_zero_entries:
+            record.entries = non_zero_entries
         if not record.entries:
             record.note = "未返回任何币种余额信息"
         return record
+
+    def fetch_usage_sync(self, usage_range: _UsageRange) -> _UsageSeries:
+        if not self.usage_authorization:
+            return _UsageSeries(
+                usage_range,
+                note="需配置 DeepSeek 控制台 Authorization 后才能查询历史消费",
+                supported=False,
+            )
+        parsed = urllib.parse.urlsplit(self.usage_base_url)
+        if parsed.scheme.lower() != "https" or not parsed.netloc:
+            raise _BalanceConfigError("DeepSeek 用量查询基地址必须是合法 HTTPS URL")
+        if "\r" in self.usage_session_cookie or "\n" in self.usage_session_cookie:
+            raise _BalanceConfigError("DeepSeek 用量查询 Session Cookie 不能包含换行符")
+        if "\r" in self.usage_authorization or "\n" in self.usage_authorization:
+            raise _BalanceConfigError("DeepSeek 用量查询 Authorization 不能包含换行符")
+        # DeepSeek 控制台把 YYYY-MM-DD 转成 UTC 零点秒级时间戳，并固定传
+        # tz=0。使用中国时区零点会得到非 UTC 日界线，接口会返回 INVALID_PARAM。
+        start = int(datetime.datetime.combine(
+            usage_range.start_date, datetime.time.min, tzinfo=datetime.timezone.utc,
+        ).timestamp())
+        end = int(datetime.datetime.combine(
+            usage_range.end_date + datetime.timedelta(days=1),
+            datetime.time.min,
+            tzinfo=datetime.timezone.utc,
+        ).timestamp())
+        query = urllib.parse.urlencode({"start": start, "end": end, "tz": 0})
+        request = urllib.request.Request(
+            f"{self.usage_base_url}{DEEPSEEK_USAGE_PATH}?{query}", method="GET",
+        )
+        request.add_header("Accept", "application/json")
+        if self.usage_session_cookie:
+            request.add_header("Cookie", self.usage_session_cookie)
+        authorization = self.usage_authorization
+        if authorization.lower().startswith("authorization:"):
+            authorization = authorization.split(":", 1)[1].strip()
+        if not authorization.lower().startswith("bearer "):
+            authorization = f"Bearer {authorization}"
+        request.add_header("Authorization", authorization)
+        request.add_header("User-Agent", self.user_agent)
+        payload = self._read_json_request(request)
+        response_code = payload.get("code")
+        response_message = str(payload.get("msg") or payload.get("message") or "").strip()
+        if response_code not in (None, 0, "0"):
+            if response_code == 40002 or response_message.lower() == "missing token":
+                raise _BalanceBusinessError(
+                    "DeepSeek 用量 Authorization 缺失或已失效，请从控制台请求中重新复制",
+                )
+            detail = f"{response_code}: {response_message}" if response_message else str(response_code)
+            raise _BalanceBusinessError(f"DeepSeek 用量接口返回业务失败：{detail}")
+        response_data = payload.get("data")
+        if isinstance(response_data, dict):
+            biz_code = response_data.get("biz_code")
+            if biz_code not in (None, 0, "0"):
+                biz_message = str(response_data.get("biz_msg") or "未知错误")
+                raise _BalanceBusinessError(
+                    f"DeepSeek 用量接口返回业务失败：{biz_code}: {biz_message}",
+                )
+        biz_data = response_data.get("biz_data") if isinstance(response_data, dict) else None
+        currencies = biz_data.get("data") if isinstance(biz_data, dict) else None
+        if not isinstance(currencies, list):
+            raise _BalanceBusinessError("DeepSeek 用量响应缺少 data.biz_data.data")
+
+        candidates: List[Tuple[str, Dict[datetime.date, Decimal]]] = []
+        for currency_item in currencies:
+            if not isinstance(currency_item, dict):
+                continue
+            currency = str(currency_item.get("currency") or "CNY").upper()
+            values: Dict[datetime.date, Decimal] = {}
+            for series in currency_item.get("series") or []:
+                if not isinstance(series, dict):
+                    continue
+                for bucket in series.get("buckets") or []:
+                    if not isinstance(bucket, dict) or bucket.get("time") is None:
+                        continue
+                    day = datetime.datetime.fromtimestamp(
+                        int(bucket["time"]), CHINA_TIMEZONE,
+                    ).date()
+                    if usage_range.start_date <= day <= usage_range.end_date:
+                        values[day] = values.get(day, Decimal("0")) + _decimal_amount(
+                            bucket.get("cost") or 0,
+                        )
+            candidates.append((currency, values))
+        if not candidates:
+            return _UsageSeries(usage_range, note="该时段暂无消费记录")
+        currency, values = max(
+            candidates,
+            key=lambda item: sum(item[1].values(), Decimal("0")),
+        )
+        return _UsageSeries(usage_range, currency=currency, values=values)
 
 
 class _SiliconFlowProvider(_BalanceProvider):
@@ -464,9 +800,13 @@ class _AliyunBssOpenApiProvider(_BalanceProvider):
         return ALIYUN_DEFAULT_ENDPOINT
 
     def fetch_sync(self) -> Dict[str, Any]:
+        return self._request_action(ALIYUN_QUERY_ACCOUNT_BALANCE_ACTION)
+
+    def _request_action(self, action: str,
+                        action_params: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
         base_url = self._require_https_base_url()
         params: Dict[str, str] = {
-            "Action": ALIYUN_QUERY_ACCOUNT_BALANCE_ACTION,
+            "Action": action,
             "Version": ALIYUN_BSSOPENAPI_VERSION,
             "Format": "JSON",
             "AccessKeyId": self.api_key,
@@ -475,6 +815,7 @@ class _AliyunBssOpenApiProvider(_BalanceProvider):
             "SignatureNonce": str(uuid.uuid4()),
             "Timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
+        params.update(action_params or {})
         params["Signature"] = self._sign(params)
         url = f"{base_url}/?{self._canonical_query(params)}"
         req = urllib.request.Request(url, method="GET")
@@ -485,16 +826,16 @@ class _AliyunBssOpenApiProvider(_BalanceProvider):
             with _NO_REDIRECT_OPENER.open(req, timeout=self.timeout) as resp:
                 body = resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
-            raise _BalanceHTTPError(exc.code, self._extract_http_error_detail(exc))
+            raise _BalanceHTTPError(exc.code, self._extract_http_error_detail(exc)) from exc
         except urllib.error.URLError as exc:
             if isinstance(exc.reason, TimeoutError):
-                raise _BalanceRequestError(f"请求超时：{exc.reason}")
-            raise _BalanceRequestError(str(exc.reason or exc))
+                raise _BalanceRequestError(f"请求超时：{exc.reason}") from exc
+            raise _BalanceRequestError(str(exc.reason or exc)) from exc
 
         try:
             payload = json.loads(body)
         except ValueError as exc:
-            raise _BalanceRequestError(f"响应不是合法 JSON：{exc}")
+            raise _BalanceRequestError(f"响应不是合法 JSON：{exc}") from exc
 
         if isinstance(payload, dict):
             code = str(payload.get("Code") or "").strip()
@@ -537,6 +878,57 @@ class _AliyunBssOpenApiProvider(_BalanceProvider):
             }],
         )
 
+    def fetch_usage_sync(self, usage_range: _UsageRange) -> _UsageSeries:
+        values: Dict[datetime.date, Decimal] = {}
+        currency = "CNY"
+        # QueryBill 返回结算账单，当前账期可能只包含一条整月聚合记录。
+        # 其 UsageStartTime 是账单起始日，不能用来拆分每日费用，否则查询
+        # 近 7 天时可能把整月金额错误地过滤为 0。QueryAccountBill 的 DAILY
+        # 粒度才与费用中心“按天”账单口径一致。
+        for day in usage_range.dates():
+            page_num = 1
+            while True:
+                try:
+                    payload = self._request_action(ALIYUN_QUERY_ACCOUNT_BILL_ACTION, {
+                        "BillingCycle": day.strftime("%Y-%m"),
+                        "BillingDate": day.isoformat(),
+                        "Granularity": "DAILY",
+                        "IsGroupByProduct": "false",
+                        "IsHideZeroCharge": "true",
+                        "PageNum": str(page_num),
+                        "PageSize": "300",
+                    })
+                except _BalanceHTTPError as exc:
+                    if "NotAuthorized" in exc.detail:
+                        raise _BalanceBusinessError(
+                            "阿里云 RAM 缺少 bssapi:QueryAccountBill 权限",
+                        ) from exc
+                    raise
+                data = payload.get("Data")
+                items_wrapper = data.get("Items") if isinstance(data, dict) else None
+                items = items_wrapper.get("Item") if isinstance(items_wrapper, dict) else None
+                if items is None:
+                    items = []
+                if not isinstance(items, list):
+                    raise _BalanceBusinessError("阿里云按日账单响应 Data.Items.Item 格式错误")
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    currency = str(item.get("Currency") or currency).upper()
+                    values[day] = values.get(day, Decimal("0")) + _decimal_amount(
+                        item.get("PretaxAmount") or 0,
+                    )
+                total_count = int(data.get("TotalCount") or 0) if isinstance(data, dict) else 0
+                if len(items) < 300 or page_num * 300 >= total_count:
+                    break
+                page_num += 1
+        return _UsageSeries(
+            usage_range,
+            currency=currency,
+            values=values,
+            note="阿里云账号级按日账单消费",
+        )
+
     def _sign(self, params: Dict[str, str]) -> str:
         canonical = self._canonical_query(params)
         string_to_sign = f"GET&%2F&{self._percent_encode(canonical)}"
@@ -554,6 +946,440 @@ class _AliyunBssOpenApiProvider(_BalanceProvider):
     @staticmethod
     def _percent_encode(value: Any) -> str:
         return urllib.parse.quote(str(value), safe="~")
+
+
+class _VolcengineBillingProvider(_BalanceProvider):
+    """通过火山引擎费用中心 OpenAPI 查询火山方舟扣费账户余额。"""
+
+    display_name = "火山方舟"
+
+    def __init__(self, access_key_id: str, secret_access_key: str,
+                 endpoint: str, timeout: int) -> None:
+        super().__init__(api_key=access_key_id, base_url=endpoint, timeout=timeout)
+        self.secret_access_key = secret_access_key
+
+    @property
+    def default_base_url(self) -> str:
+        return VOLCENGINE_DEFAULT_ENDPOINT
+
+    def fetch_sync(self) -> Dict[str, Any]:
+        return self._request_action(VOLCENGINE_BILLING_ACTION)
+
+    def _request_action(self, action: str,
+                        body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        method = "POST" if body is not None else "GET"
+        request = self._build_signed_request(action=action, method=method, body=body)
+        payload = self._read_json_request(request)
+        metadata = payload.get("ResponseMetadata") if isinstance(payload, dict) else None
+        error = metadata.get("Error") if isinstance(metadata, dict) else None
+        if isinstance(error, dict):
+            code = str(error.get("Code") or "").strip()
+            message = str(error.get("Message") or "火山引擎返回业务失败").strip()
+            raise _BalanceBusinessError(f"{code}: {message}" if code else message)
+        return payload
+
+    def _build_signed_request(self, action: str = VOLCENGINE_BILLING_ACTION,
+                              method: str = "GET",
+                              body: Optional[Dict[str, Any]] = None,
+                              now: Optional[datetime.datetime] = None) -> urllib.request.Request:
+        """按火山引擎 HMAC-SHA256 V4 规则构造费用中心请求。"""
+        base_url = self._require_https_base_url()
+        parsed = urllib.parse.urlsplit(base_url)
+        if parsed.path not in ("", "/"):
+            raise _BalanceConfigError("火山引擎 Endpoint 不能包含路径")
+
+        request_time = now or datetime.datetime.now(datetime.timezone.utc)
+        if request_time.tzinfo is None:
+            request_time = request_time.replace(tzinfo=datetime.timezone.utc)
+        request_time = request_time.astimezone(datetime.timezone.utc)
+        x_date = request_time.strftime("%Y%m%dT%H%M%SZ")
+        short_date = request_time.strftime("%Y%m%d")
+        query_params = {
+            "Action": action,
+            "Version": VOLCENGINE_BILLING_VERSION,
+        }
+        canonical_query = "&".join(
+            f"{self._percent_encode(key)}={self._percent_encode(value)}"
+            for key, value in sorted(query_params.items())
+        )
+        payload_bytes = (
+            json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            if body is not None else b""
+        )
+        payload_hash = hashlib.sha256(payload_bytes).hexdigest()
+        signed_headers = "content-type;host;x-content-sha256;x-date"
+        canonical_headers = (
+            "content-type:application/json\n"
+            f"host:{parsed.netloc}\n"
+            f"x-content-sha256:{payload_hash}\n"
+            f"x-date:{x_date}\n"
+        )
+        canonical_request = "\n".join([
+            method,
+            "/",
+            canonical_query,
+            canonical_headers,
+            signed_headers,
+            payload_hash,
+        ])
+        credential_scope = (
+            f"{short_date}/{VOLCENGINE_BILLING_REGION}/"
+            f"{VOLCENGINE_BILLING_SERVICE}/request"
+        )
+        string_to_sign = "\n".join([
+            "HMAC-SHA256",
+            x_date,
+            credential_scope,
+            hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
+        ])
+        signing_key = self._derive_signing_key(short_date)
+        signature = hmac.new(signing_key, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+        authorization = (
+            f"HMAC-SHA256 Credential={self.api_key}/{credential_scope}, "
+            f"SignedHeaders={signed_headers}, Signature={signature}"
+        )
+
+        request = urllib.request.Request(
+            f"{base_url}/?{canonical_query}", data=payload_bytes or None, method=method,
+        )
+        request.add_header("Authorization", authorization)
+        request.add_header("Content-Type", "application/json")
+        request.add_header("Host", parsed.netloc)
+        request.add_header("X-Content-Sha256", payload_hash)
+        request.add_header("X-Date", x_date)
+        request.add_header("User-Agent", self.user_agent)
+        return request
+
+    def fetch_usage_sync(self, usage_range: _UsageRange) -> _UsageSeries:
+        values: Dict[datetime.date, Decimal] = {}
+        currency = "CNY"
+        for month in usage_range.months():
+            offset = 0
+            while True:
+                payload = self._request_action(VOLCENGINE_BILL_DETAIL_ACTION, {
+                    "BillPeriod": month,
+                    "GroupPeriod": 1,
+                    "Limit": 300,
+                    "Offset": offset,
+                    "IgnoreZero": 1,
+                    "NeedRecordNum": 1,
+                })
+                result = payload.get("Result")
+                items = result.get("List") if isinstance(result, dict) else None
+                if items is None:
+                    items = []
+                if not isinstance(items, list):
+                    raise _BalanceBusinessError("火山引擎账单响应 Result.List 格式错误")
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    day = _date_in_range(str(item.get("ExpenseDate") or ""), usage_range)
+                    if day is None:
+                        continue
+                    currency = str(item.get("Currency") or currency).upper()
+                    values[day] = values.get(day, Decimal("0")) + _decimal_amount(
+                        item.get("PayableAmount") or 0,
+                    )
+                record_num = int(result.get("Total") or 0) if isinstance(result, dict) else 0
+                offset += len(items)
+                if len(items) < 300 or (record_num and offset >= record_num):
+                    break
+        return _UsageSeries(
+            usage_range,
+            currency=currency,
+            values=values,
+            note="火山引擎账号级账单消费",
+        )
+
+    def _derive_signing_key(self, short_date: str) -> bytes:
+        key_date = hmac.new(
+            self.secret_access_key.encode("utf-8"), short_date.encode("utf-8"), hashlib.sha256,
+        ).digest()
+        key_region = hmac.new(
+            key_date, VOLCENGINE_BILLING_REGION.encode("utf-8"), hashlib.sha256,
+        ).digest()
+        key_service = hmac.new(
+            key_region, VOLCENGINE_BILLING_SERVICE.encode("utf-8"), hashlib.sha256,
+        ).digest()
+        return hmac.new(key_service, b"request", hashlib.sha256).digest()
+
+    @staticmethod
+    def _percent_encode(value: Any) -> str:
+        return urllib.parse.quote(str(value), safe="~")
+
+    def to_record(self, payload: Dict[str, Any]) -> _BalanceRecord:
+        result = payload.get("Result") if isinstance(payload, dict) else None
+        if not isinstance(result, dict):
+            return _BalanceRecord(self.display_name, note="响应缺少 Result 字段，无法解析", status_ok=False)
+        return _BalanceRecord(
+            display_name=self.display_name,
+            status="正常",
+            status_ok=True,
+            note="火山引擎账号级余额；火山方舟按量计费从该账户扣费",
+            entries=[{
+                "currency": "CNY",
+                "total": self._format_amount(result.get("AvailableBalance")),
+                "granted": self._format_amount(result.get("CreditLimit")),
+                "topped": self._format_amount(result.get("CashBalance")),
+                "labels": {"total": "可用余额", "granted": "信控额度", "topped": "现金余额"},
+            }],
+        )
+
+
+class _ConsoleCredentialProvider(_BalanceProvider):
+    """使用官方控制台会话凭证查询未提供公开余额 API 的平台。"""
+
+    def __init__(self, credential: str, base_url: str, timeout: int) -> None:
+        super().__init__(api_key="", base_url=base_url, timeout=timeout)
+        self.credential = credential.strip()
+
+    def fetch_sync(self) -> Dict[str, Any]:
+        return self._request_console(self.path)
+
+    def _request_console(self, path: str, method: str = "GET",
+                         query: Optional[Dict[str, Any]] = None,
+                         body: Optional[Dict[str, Any]] = None,
+                         headers: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+        base_url = self._require_https_base_url()
+        query_string = urllib.parse.urlencode(query or {})
+        url = f"{base_url}{path}"
+        if query_string:
+            url = f"{url}?{query_string}"
+        body_bytes = (
+            json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            if body is not None else None
+        )
+        request = urllib.request.Request(url, data=body_bytes, method=method)
+        request.add_header("Accept", "application/json")
+        if body_bytes is not None:
+            request.add_header("Content-Type", "application/json")
+        for header_name, header_value in self._auth_headers().items():
+            request.add_header(header_name, header_value)
+        for header_name, header_value in (headers or {}).items():
+            request.add_header(header_name, header_value)
+        request.add_header("User-Agent", self.user_agent)
+        try:
+            with _NO_REDIRECT_OPENER.open(request, timeout=self.timeout) as response:
+                body = response.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            raise _BalanceHTTPError(exc.code, self._extract_http_error_detail(exc)) from exc
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, TimeoutError):
+                raise _BalanceRequestError(f"请求超时：{exc.reason}") from exc
+            raise _BalanceRequestError(str(exc.reason or exc)) from exc
+        try:
+            payload = json.loads(body)
+        except ValueError as exc:
+            raise _BalanceRequestError(f"响应不是合法 JSON：{exc}") from exc
+        self._validate_business_response(payload)
+        return payload
+
+    def _auth_headers(self) -> Dict[str, str]:
+        raise NotImplementedError
+
+    def _validate_business_response(self, payload: Any) -> None:
+        if not isinstance(payload, dict):
+            raise _BalanceBusinessError("控制台接口返回了非对象响应")
+        code = payload.get("code")
+        if code is None or str(code).strip().lower() in {"0", "200", "success", "ok"}:
+            return
+        message = payload.get("msg") or payload.get("message") or "控制台会话已失效或接口返回业务失败"
+        raise _BalanceBusinessError(f"{code}: {message}")
+
+    @staticmethod
+    def _unwrap_data(payload: Dict[str, Any]) -> Dict[str, Any]:
+        data = payload.get("data")
+        return data if isinstance(data, dict) else payload
+
+
+class _ConsoleCookieProvider(_ConsoleCredentialProvider):
+    """使用完整 Cookie 请求头进行控制台鉴权。"""
+
+    def __init__(self, session_cookie: str, base_url: str, timeout: int) -> None:
+        super().__init__(credential=session_cookie, base_url=base_url, timeout=timeout)
+
+    def _auth_headers(self) -> Dict[str, str]:
+        if not self.credential or "=" not in self.credential:
+            raise _BalanceConfigError(f"{self.display_name} Session Cookie 格式无效")
+        if "\r" in self.credential or "\n" in self.credential:
+            raise _BalanceConfigError(f"{self.display_name} Session Cookie 不能包含换行符")
+        return {"Cookie": self.credential}
+
+
+class _ZhipuProvider(_ConsoleCredentialProvider):
+    display_name = "智谱 AI"
+    path = ZHIPU_BALANCE_PATH
+
+    def __init__(self, authorization_token: str, base_url: str, timeout: int) -> None:
+        super().__init__(credential=authorization_token, base_url=base_url, timeout=timeout)
+
+    @property
+    def default_base_url(self) -> str:
+        return ZHIPU_DEFAULT_BASE_URL
+
+    def _auth_headers(self) -> Dict[str, str]:
+        if not self.credential:
+            raise _BalanceConfigError("智谱控制台 Authorization Token 为空")
+        if "\r" in self.credential or "\n" in self.credential:
+            raise _BalanceConfigError("智谱控制台 Authorization Token 不能包含换行符")
+        token = self.credential
+        if "=" in token:
+            cookie_values = dict(
+                part.strip().split("=", 1)
+                for part in token.split(";")
+                if "=" in part
+            )
+            token = cookie_values.get("bigmodel_token_production", "").strip()
+            if not token:
+                raise _BalanceConfigError(
+                    "智谱 Cookie 中缺少 bigmodel_token_production；请填写该 Cookie 的值",
+                )
+        if token.lower().startswith("bearer "):
+            raise _BalanceConfigError("智谱 Token 请只填写原始值，不要添加 Bearer 前缀")
+        return {"Authorization": token}
+
+    def fetch_usage_sync(self, usage_range: _UsageRange) -> _UsageSeries:
+        values: Dict[datetime.date, Decimal] = {}
+        currency = "CNY"
+        for month in usage_range.months():
+            page_num = 1
+            while True:
+                payload = self._request_console(ZHIPU_USAGE_PATH, query={
+                    "billingMonth": month,
+                    "billStatus": "",
+                    "modelProductName": "",
+                    "paymentType": "",
+                    "pageNum": page_num,
+                    "pageSize": 200,
+                })
+                data = payload.get("data")
+                rows = data.get("rows") if isinstance(data, dict) else None
+                if rows is None:
+                    rows = payload.get("rows")
+                if rows is None:
+                    rows = []
+                if not isinstance(rows, list):
+                    raise _BalanceBusinessError("智谱账单响应 rows 格式错误")
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    day = _date_in_range(str(row.get("billingDate") or ""), usage_range)
+                    if day is None:
+                        continue
+                    currency = str(row.get("currency") or currency).upper()
+                    values[day] = values.get(day, Decimal("0")) + _decimal_amount(
+                        row.get("settlementAmount") or 0,
+                    )
+                total = int(data.get("total") or 0) if isinstance(data, dict) else 0
+                if len(rows) < 200 or page_num * 200 >= total:
+                    break
+                page_num += 1
+        return _UsageSeries(usage_range, currency=currency, values=values)
+
+    def to_record(self, payload: Dict[str, Any]) -> _BalanceRecord:
+        data = self._unwrap_data(payload)
+        balance = data.get("balance")
+        if balance is None:
+            return _BalanceRecord(self.display_name, note="响应缺少 data.balance 字段，无法解析", status_ok=False)
+        return _BalanceRecord(
+            display_name=self.display_name,
+            status="正常",
+            status_ok=True,
+            note="来自智谱官方控制台；Authorization Token 过期后需要重新配置",
+            entries=[{
+                "currency": "CNY",
+                "total": self._format_amount(balance),
+                "labels": {"total": "账户余额"},
+            }],
+        )
+
+
+class _MimoProvider(_ConsoleCookieProvider):
+    display_name = "小米 MiMo"
+    path = MIMO_BALANCE_PATH
+
+    @property
+    def default_base_url(self) -> str:
+        return MIMO_DEFAULT_BASE_URL
+
+    def fetch_usage_sync(self, usage_range: _UsageRange) -> _UsageSeries:
+        values: Dict[datetime.date, Decimal] = {}
+        currency = "CNY"
+        cookie_values = dict(
+            part.strip().split("=", 1)
+            for part in self.credential.split(";")
+            if "=" in part
+        )
+        # 浏览器的 Cookie 请求头可能用双引号包裹 Base64 值，而 MiMo 前端在把
+        # api-platform_ph 追加到 POST 查询参数前会先 URL 解码并移除两侧引号。
+        platform_ph = urllib.parse.unquote(
+            cookie_values.get("api-platform_ph", "").strip().strip('"'),
+        )
+        if not platform_ph:
+            raise _BalanceConfigError(
+                "MiMo Session Cookie 缺少 api-platform_ph，请重新复制完整 Cookie 请求头",
+            )
+        for month in usage_range.months():
+            year_text, month_text = month.split("-", 1)
+            try:
+                payload = self._request_console(
+                    MIMO_USAGE_PATH,
+                    method="POST",
+                    query={"api-platform_ph": platform_ph},
+                    body={"year": int(year_text), "month": int(month_text)},
+                    headers={
+                        "Accept-Language": "zh",
+                        "Referer": f"{self.base_url}/console/usage",
+                        "X-Timezone": "Asia/Shanghai",
+                    },
+                )
+            except _BalanceHTTPError as exc:
+                if exc.status == 401:
+                    raise _BalanceBusinessError(
+                        "MiMo 用量会话无效，请从用量页面的 detail/list 请求重新复制完整 Cookie",
+                    ) from exc
+                raise
+            rows = payload.get("data")
+            if rows is None:
+                rows = []
+            if not isinstance(rows, list):
+                raise _BalanceBusinessError("MiMo 用量响应 data 格式错误")
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                day = _date_in_range(str(row.get("date") or ""), usage_range)
+                if day is None:
+                    continue
+                currency = str(row.get("currency") or currency).upper()
+                values[day] = values.get(day, Decimal("0")) + _decimal_amount(
+                    row.get("consumedAmount") or 0,
+                )
+        return _UsageSeries(
+            usage_range,
+            currency=currency,
+            values=values,
+            note="MiMo 控制台按日消费；当日数据可能延迟结算",
+        )
+
+    def to_record(self, payload: Dict[str, Any]) -> _BalanceRecord:
+        data = self._unwrap_data(payload)
+        balance = data.get("balance")
+        if balance is None:
+            return _BalanceRecord(self.display_name, note="响应缺少 data.balance 字段，无法解析", status_ok=False)
+        currency = str(data.get("currency") or "CNY").upper()
+        return _BalanceRecord(
+            display_name=self.display_name,
+            status="正常",
+            status_ok=True,
+            note="来自 MiMo 官方控制台；Session Cookie 过期后需要重新配置",
+            entries=[{
+                "currency": currency,
+                "total": self._format_amount(balance),
+                "granted": self._format_amount(data.get("giftBalance")),
+                "topped": self._format_amount(data.get("cashBalance")),
+                "labels": {"total": "可用余额", "granted": "赠送余额", "topped": "现金余额"},
+            }],
+        )
 
 
 # --- 主插件类 ---
@@ -627,6 +1453,9 @@ class LLMBalancePlugin(MaiBotPlugin):
                     api_key=api_key,
                     base_url=self.config.deepseek.base_url.strip(),
                     timeout=settings.timeout,
+                    usage_session_cookie=self.config.deepseek.usage_session_cookie.strip(),
+                    usage_authorization=self.config.deepseek.usage_authorization.strip(),
+                    usage_base_url=self.config.deepseek.usage_base_url.strip(),
                 ))
             else:
                 logger.warning("DeepSeek 已启用 (enabled=true) 但 api_key 为空，已跳过查询")
@@ -655,19 +1484,55 @@ class LLMBalancePlugin(MaiBotPlugin):
             else:
                 logger.warning("阿里云已启用 (enabled=true) 但 AccessKey 配置不完整，已跳过查询")
                 skipped.append("阿里百炼：已启用但 AccessKey ID/Secret 不完整")
+        if self.config.volcengine.enabled:
+            access_key_id = self.config.volcengine.access_key_id.strip()
+            secret_access_key = self.config.volcengine.secret_access_key.strip()
+            if access_key_id and secret_access_key:
+                result.append(_VolcengineBillingProvider(
+                    access_key_id=access_key_id,
+                    secret_access_key=secret_access_key,
+                    endpoint=self.config.volcengine.endpoint.strip(),
+                    timeout=settings.timeout,
+                ))
+            else:
+                logger.warning("火山方舟已启用 (enabled=true) 但 AccessKey 配置不完整，已跳过查询")
+                skipped.append("火山方舟：已启用但 AccessKey ID/Secret 不完整")
+        if self.config.zhipu.enabled:
+            authorization_token = self.config.zhipu.authorization_token.strip()
+            if authorization_token:
+                result.append(_ZhipuProvider(
+                    authorization_token=authorization_token,
+                    base_url=self.config.zhipu.base_url.strip(),
+                    timeout=settings.timeout,
+                ))
+            else:
+                logger.warning("智谱已启用 (enabled=true) 但 Authorization Token 为空，已跳过查询")
+                skipped.append("智谱 AI：已启用但未配置控制台 Authorization Token")
+        if self.config.mimo.enabled:
+            session_cookie = self.config.mimo.session_cookie.strip()
+            if session_cookie:
+                result.append(_MimoProvider(
+                    session_cookie=session_cookie,
+                    base_url=self.config.mimo.base_url.strip(),
+                    timeout=settings.timeout,
+                ))
+            else:
+                logger.warning("小米 MiMo 已启用 (enabled=true) 但 Session Cookie 为空，已跳过查询")
+                skipped.append("小米 MiMo：已启用但未配置控制台 Session Cookie")
         return result, skipped
 
     # ===== 命令处理 =====
 
     @Command(
         "llm_balance_query",
-        description="查询所有已启用 LLM 平台的账号余额。格式：/余额",
-        pattern=r"^\/余额$",
+        description="查询余额及用量。格式：/余额 [今日|本月|近7天]",
+        pattern=r"^\/(?:余额|用量)(?:\s*(?:今日|今天|当天|本月|当月|近\s*7\s*天|7\s*天))?$",
     )
     async def handle_balance(self, stream_id: str = "", group_id: str = "",
                              user_id: str = "", text: str = "",
                              plugin_config: Optional[dict] = None, **kwargs):
-        """查询余额：/余额"""
+        """查询余额与用量：默认近 7 天，可指定今日或本月。"""
+        usage_range = _UsageRange.from_command(text)
         if self.config.settings.admin_only and not self._check_admin(user_id):
             if not self._admin_set:
                 # admin_only=true 但没人配进白名单 → 所有人(含部署者自己)都被拒。
@@ -693,14 +1558,13 @@ class LLMBalancePlugin(MaiBotPlugin):
                 )
                 return False, "启用的平台凭证不完整", 1
             await self.ctx.send.text(
-                "❌ 未启用任何平台，请在配置文件 [deepseek] / [siliconflow] / [aliyun] 段"
-                "设置 enabled=true 并填入对应凭证",
+                "❌ 未启用任何平台，请在配置文件的平台配置段设置 enabled=true 并填入对应凭证",
                 stream_id,
             )
             return False, "无可用平台", 1
 
         await self.ctx.send.text(
-            f"⏳ 正在并行查询 {len(providers)} 个平台...", stream_id,
+            f"⏳ 正在并行查询 {len(providers)} 个平台的余额与{usage_range.label}用量...", stream_id,
         )
 
         # 并行查询；阻塞式 urllib 放进线程池时限制并发，避免多平台扩展后压垮默认线程池。
@@ -708,24 +1572,38 @@ class LLMBalancePlugin(MaiBotPlugin):
             max(1, min(DEFAULT_PROVIDER_CONCURRENCY, len(providers))),
         )
 
-        async def _run(provider: _BalanceProvider) -> Tuple[_BalanceProvider, Any]:
-            try:
-                async with fetch_semaphore:
-                    payload = await _fetch_with_retry(provider)
-                return provider, payload
-            except Exception as exc:
-                return provider, exc
+        async def _run(provider: _BalanceProvider) -> Tuple[_BalanceProvider, Any, Any]:
+            balance_result: Any
+            usage_result: Any
+            async with fetch_semaphore:
+                try:
+                    balance_result = await _fetch_with_retry(provider)
+                except Exception as exc:
+                    balance_result = exc
+                try:
+                    usage_result = await asyncio.to_thread(
+                        provider.fetch_usage_sync, usage_range,
+                    )
+                except Exception as exc:
+                    usage_result = exc
+            return provider, balance_result, usage_result
 
         results = await asyncio.gather(*[_run(p) for p in providers])
 
         # 转换为结构化记录（成功项保留 record，失败项保留异常）
         records: List[Tuple[_BalanceProvider, Any]] = []
-        for provider, payload_or_exc in results:
+        for provider, payload_or_exc, usage_or_exc in results:
             if isinstance(payload_or_exc, Exception):
                 records.append((provider, payload_or_exc))
                 continue
             try:
-                records.append((provider, provider.to_record(payload_or_exc)))
+                record = provider.to_record(payload_or_exc)
+                if isinstance(usage_or_exc, _UsageSeries):
+                    record.usage = usage_or_exc
+                elif isinstance(usage_or_exc, Exception):
+                    record.usage_error = self._format_usage_error(usage_or_exc)
+                    logger.warning("%s 用量查询失败：%s", provider.display_name, usage_or_exc)
+                records.append((provider, record))
             except Exception as exc:
                 records.append((provider, exc))
 
@@ -744,7 +1622,7 @@ class LLMBalancePlugin(MaiBotPlugin):
             failure_stage: str = ""
             failure_exc: Optional[Exception] = None
             try:
-                html_doc = self._render_html_card(records, skipped_notes)
+                html_doc = self._render_html_card(records, skipped_notes, usage_range)
             except Exception as exc:
                 failure_stage = "html_compose"
                 failure_exc = exc
@@ -797,7 +1675,7 @@ class LLMBalancePlugin(MaiBotPlugin):
                 fmt = OUTPUT_FORMAT_TEXT
 
         if fmt in (OUTPUT_FORMAT_TEXT, OUTPUT_FORMAT_BOTH):
-            report = self._format_text_report(records, skipped_notes)
+            report = self._format_text_report(records, skipped_notes, usage_range)
             if render_fallback_notice:
                 report = f"{render_fallback_notice}\n\n{report}"
             send_result = await self.ctx.send.text(report, stream_id)
@@ -813,9 +1691,11 @@ class LLMBalancePlugin(MaiBotPlugin):
     @classmethod
     def _format_text_report(cls,
                             records: Sequence[Tuple[_BalanceProvider, Any]],
-                            skipped_notes: Sequence[str] = ()) -> str:
+                            skipped_notes: Sequence[str] = (),
+                            usage_range: Optional[_UsageRange] = None) -> str:
         """把所有 Provider 的结果（record 或异常）汇总为发送给用户的文本。"""
-        lines: List[str] = ["💰 LLM 平台余额"]
+        range_label = usage_range.label if usage_range else "近 7 天"
+        lines: List[str] = [f"💰 LLM 平台余额 · {range_label}用量"]
         for provider, item in records:
             lines.append("———")
             lines.append(f"【{provider.display_name}】")
@@ -869,7 +1749,19 @@ class LLMBalancePlugin(MaiBotPlugin):
         return None
 
     @staticmethod
-    def _format_record_text_lines(record: _BalanceRecord) -> List[str]:
+    def _format_usage_error(item: Exception) -> str:
+        """把用量查询异常转换成适合卡片展示的短消息。"""
+        if isinstance(item, _BalanceHTTPError):
+            if item.status in (401, 403):
+                return "用量凭证无效或缺少账单查询权限"
+            return f"用量接口 HTTP {item.status}：{item.detail}"
+        if isinstance(item, _BalanceConfigError):
+            return f"用量配置错误：{item}"
+        if isinstance(item, (_BalanceBusinessError, _BalanceRequestError)):
+            return f"用量查询失败：{item}"
+        return "用量查询出现内部错误（详见日志）"
+    @classmethod
+    def _format_record_text_lines(cls, record: _BalanceRecord) -> List[str]:
         lines: List[str] = []
         if record.status:
             mark = "✅" if record.status_ok else "⚠️"
@@ -892,6 +1784,17 @@ class LLMBalancePlugin(MaiBotPlugin):
             if topped is not None:
                 topped_label = labels.get("topped") or "充值余额"
                 lines.append(f"{topped_label}：{symbol}{topped}")
+        if record.usage is not None:
+            usage = record.usage
+            if usage.supported:
+                symbol = CURRENCY_SYMBOLS.get(usage.currency, "")
+                lines.append(
+                    f"{usage.range.label}消费：{symbol}{cls._format_usage_amount(usage.total)}"
+                )
+            elif usage.note:
+                lines.append(f"用量：暂不可用（{usage.note}）")
+        elif record.usage_error:
+            lines.append(f"用量：{record.usage_error}")
         return lines
 
     # ===== 报告组装：HTML 卡片 =====
@@ -907,14 +1810,16 @@ class LLMBalancePlugin(MaiBotPlugin):
                 if item.note:
                     height += 24
                 height += max(1, len(item.entries)) * 64
+                height += 190
             else:
                 height += 32
-        return min(max(height, 480), 2400)
+        return min(max(height, 480), 4200)
 
     @classmethod
     def _render_html_card(cls,
                          records: Sequence[Tuple[_BalanceProvider, Any]],
-                         skipped_notes: Sequence[str] = ()) -> str:
+                         skipped_notes: Sequence[str] = (),
+                         usage_range: Optional[_UsageRange] = None) -> str:
         """把所有平台的结果渲染为单张 HTML 卡片，供 html2png 截图。"""
         sections: List[str] = []
         for provider, item in records:
@@ -929,6 +1834,7 @@ class LLMBalancePlugin(MaiBotPlugin):
                 f'  <div class="error-text">{html.escape(note)}</div>'
                 f'</div>'
             )
+        range_label = usage_range.label if usage_range else "近 7 天"
         return f"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8"><style>
 * {{ box-sizing: border-box; }}
@@ -1022,6 +1928,29 @@ body {{
   font-size: 12px;
   padding: 2px 0 6px 0;
 }}
+.usage-box {{
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed #dbe2ef;
+}}
+.usage-head {{
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}}
+.usage-title {{ font-size: 12px; font-weight: 600; color: #374151; }}
+.usage-total {{ font-size: 13px; font-weight: 600; color: #2563eb; }}
+.usage-note {{ font-size: 11px; color: #6b7280; margin-top: 3px; }}
+.usage-unavailable {{
+  margin-top: 10px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: #f3f4f6;
+  color: #6b7280;
+  font-size: 12px;
+}}
+.usage-svg {{ width: 100%; height: 126px; display: block; }}
 .footer {{
   text-align: right;
   font-size: 11px;
@@ -1032,11 +1961,78 @@ body {{
 <body>
 <div id="card">
   <h1 class="card-title">💰 LLM 平台余额</h1>
-  <p class="card-subtitle">共 {len(records)} 个平台</p>
+  <p class="card-subtitle">共 {len(records)} 个平台 · {html.escape(range_label)}用量</p>
   {''.join(sections)}
-  <div class="footer">MaiBot · LLM Balance Plugin v{PLUGIN_VERSION}</div>
+  <div class="footer">MaiBot · LLM Balance Monitor v{PLUGIN_VERSION}</div>
 </div>
 </body></html>"""
+
+    @staticmethod
+    def _format_usage_amount(value: Decimal) -> str:
+        precision = Decimal("0.0001") if value != 0 and abs(value) < Decimal("0.01") else Decimal("0.01")
+        return format(value.quantize(precision), "f")
+
+    @classmethod
+    def _render_usage_section(cls, record: _BalanceRecord) -> str:
+        if record.usage_error:
+            return (
+                f'<div class="usage-unavailable">⚠️ {html.escape(record.usage_error)}</div>'
+            )
+        usage = record.usage
+        if usage is None:
+            return '<div class="usage-unavailable">用量数据未返回</div>'
+        if not usage.supported:
+            message = usage.note or "官方 API 暂不支持历史用量查询"
+            return f'<div class="usage-unavailable">用量统计：{html.escape(message)}</div>'
+
+        width, height = 580, 126
+        left, right, top, bottom = 38, 10, 12, 23
+        plot_width = width - left - right
+        plot_height = height - top - bottom
+        numeric_values = [value for _, value in usage.points]
+        maximum = max(numeric_values, default=Decimal("0"))
+        scale_max = maximum if maximum > 0 else Decimal("1")
+        coordinates: List[Tuple[float, float]] = []
+        point_count = len(usage.points)
+        for index, (_, value) in enumerate(usage.points):
+            x = left + (plot_width / 2 if point_count == 1 else plot_width * index / (point_count - 1))
+            y = top + plot_height * (1 - float(value / scale_max))
+            coordinates.append((x, y))
+        polyline = " ".join(f"{x:.1f},{y:.1f}" for x, y in coordinates)
+        circles = "".join(
+            f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.8" fill="#2563eb"/>'
+            for x, y in coordinates
+        )
+        label_indexes = sorted({0, max(0, point_count // 2), max(0, point_count - 1)})
+        date_labels = "".join(
+            f'<text x="{coordinates[index][0]:.1f}" y="121" text-anchor="middle" '
+            f'font-size="9" fill="#6b7280">{usage.points[index][0].strftime("%m-%d")}</text>'
+            for index in label_indexes if coordinates
+        )
+        symbol = CURRENCY_SYMBOLS.get(usage.currency, "")
+        max_label = cls._format_usage_amount(maximum)
+        total_label = cls._format_usage_amount(usage.total)
+        note_html = (
+            f'<div class="usage-note">{html.escape(usage.note)}</div>' if usage.note else ""
+        )
+        return (
+            f'<div class="usage-box">'
+            f'  <div class="usage-head">'
+            f'    <span class="usage-title">{html.escape(usage.range.label)}每日消费</span>'
+            f'    <span class="usage-total">合计 {html.escape(symbol + total_label)} {html.escape(usage.currency)}</span>'
+            f'  </div>'
+            f'  <svg class="usage-svg" viewBox="0 0 {width} {height}" role="img">'
+            f'    <line x1="{left}" y1="{top}" x2="{left}" y2="{top + plot_height}" stroke="#dbe2ef"/>'
+            f'    <line x1="{left}" y1="{top + plot_height}" x2="{width - right}" y2="{top + plot_height}" stroke="#dbe2ef"/>'
+            f'    <line x1="{left}" y1="{top + plot_height / 2:.1f}" x2="{width - right}" y2="{top + plot_height / 2:.1f}" stroke="#eef2f7"/>'
+            f'    <text x="2" y="{top + 4}" font-size="9" fill="#6b7280">{html.escape(max_label)}</text>'
+            f'    <text x="24" y="{top + plot_height + 3}" font-size="9" fill="#6b7280">0</text>'
+            f'    <polyline points="{polyline}" fill="none" stroke="#2563eb" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>'
+            f'    {circles}{date_labels}'
+            f'  </svg>'
+            f'  {note_html}'
+            f'</div>'
+        )
 
     @classmethod
     def _render_provider_section(cls, provider: _BalanceProvider, item: Any) -> str:
@@ -1090,6 +2086,7 @@ body {{
             )
 
         entries_html = "".join(entry_blocks) or '<div class="note-text">无可展示的余额条目</div>'
+        usage_html = cls._render_usage_section(item)
 
         return (
             f'<div class="provider">'
@@ -1099,6 +2096,7 @@ body {{
             f'  </div>'
             f'  {note_html}'
             f'  {entries_html}'
+            f'  {usage_html}'
             f'</div>'
         )
 

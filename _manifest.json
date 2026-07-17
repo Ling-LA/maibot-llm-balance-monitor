@@ -1,18 +1,18 @@
 {
   "manifest_version": 2,
-  "version": "1.6.2",
-  "name": "LLM 平台余额查询插件 | LLM Balance Plugin",
-  "description": "通过聊天命令 /余额 并行查询 DeepSeek、SiliconFlow 和阿里云账号余额，支持 HTML 卡片可视化输出，仅依赖 Python 标准库。",
+  "version": "1.8.4",
+  "name": "MaiBot LLM 余额与用量统计 | LLM Balance Monitor",
+  "description": "为 MaiBot 查询多个 LLM 平台的账户余额与按日消费趋势，支持近 7 天、今日、本月折线图及图片卡片汇总。",
   "author": {
-    "name": "TaiYang",
-    "url": "https://github.com/TAIY2020"
+    "name": "Ling-LA",
+    "url": "https://github.com/Ling-LA"
   },
   "license": "MIT",
   "urls": {
-    "repository": "https://github.com/TAIY2020/llm_balance_plugin",
-    "homepage": "https://github.com/TAIY2020/llm_balance_plugin",
-    "documentation": "https://github.com/TAIY2020/llm_balance_plugin",
-    "issues": "https://github.com/TAIY2020/llm_balance_plugin/issues"
+    "repository": "https://github.com/Ling-LA/maibot-llm-balance-monitor",
+    "homepage": "https://github.com/Ling-LA/maibot-llm-balance-monitor",
+    "documentation": "https://github.com/Ling-LA/maibot-llm-balance-monitor/blob/main/README.md",
+    "issues": "https://github.com/Ling-LA/maibot-llm-balance-monitor/issues"
   },
   "host_application": {
     "min_version": "1.0.0",
@@ -42,5 +42,5 @@
       "value": "./icon.svg"
     }
   },
-  "id": "TAIY2020.llm-balance-plugin"
+  "id": "Ling-LA.llm-balance-monitor"
 }
